@@ -12,6 +12,7 @@ from typing import Awaitable, Callable, Optional, Tuple
 from dotenv import load_dotenv
 from groq import AsyncGroq
 from telegram import InputFile, Update
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -30,7 +31,7 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 ALLOWED_USER_ID = os.getenv("ALLOWED_USER_ID")
 GROQ_MODEL = "whisper-large-v3-turbo"
-BOT_VERSION = "2.0.2"
+BOT_VERSION = "2.0.3"
 __version__ = BOT_VERSION
 
 CHUNK_SECONDS = 5 * 60
@@ -38,6 +39,16 @@ FINAL_CHUNK_GRACE_SECONDS = 30
 TELEGRAM_DOWNLOAD_LIMIT_BYTES = 20_000_000
 MAX_AUTOMATIC_LIMIT_WAIT_SECONDS = 70
 GROQ_MAX_ATTEMPTS = 4
+# One first try plus up to three silent retries for Telegram transfers.
+TELEGRAM_MAX_ATTEMPTS = 4
+TELEGRAM_RETRY_DELAYS = (2.0, 5.0, 10.0)
+# The Local Bot API answers get_file only after it has fetched the whole file,
+# which takes far longer than the library's 5-second default for large media.
+TELEGRAM_FILE_TIMEOUT_SECONDS = 300
+TELEGRAM_UPLOAD_TIMEOUT_SECONDS = 60
+# Audio codecs that can be cut into chunks without re-encoding.
+STREAM_COPY_EXTENSIONS = {"mp3": ".mp3", "aac": ".m4a", "opus": ".ogg", "vorbis": ".ogg"}
+GROQ_UPLOAD_LIMIT_BYTES = 24_000_000
 MEDIA_JOB_CONCURRENCY = 2
 UPDATE_CONCURRENCY = 8
 
@@ -201,6 +212,45 @@ def request_metric_text(label: str, metric: LimitUsage) -> str:
     )
 
 
+async def telegram_retry(label: str, operation: Callable[[], Awaitable[object]]):
+    """Run a Telegram call, silently retrying temporary network failures."""
+    for attempt in range(1, TELEGRAM_MAX_ATTEMPTS + 1):
+        try:
+            return await operation()
+        except (NetworkError, RetryAfter) as exc:
+            # BadRequest subclasses NetworkError but will never succeed on retry.
+            if isinstance(exc, BadRequest) or attempt >= TELEGRAM_MAX_ATTEMPTS:
+                raise
+            if isinstance(exc, RetryAfter):
+                delay = float(exc.retry_after) + 0.5
+            else:
+                delay = TELEGRAM_RETRY_DELAYS[
+                    min(attempt - 1, len(TELEGRAM_RETRY_DELAYS) - 1)
+                ]
+            logger.warning(
+                "%s attempt %s/%s failed (%s); retrying",
+                label,
+                attempt,
+                TELEGRAM_MAX_ATTEMPTS,
+                type(exc).__name__,
+            )
+            await asyncio.sleep(delay)
+
+
+async def best_effort(operation: Awaitable[object]):
+    """Await a cosmetic Telegram update without letting it abort a job."""
+    try:
+        return await operation
+    except TelegramError as exc:
+        logger.warning("Skipped a status update (%s)", type(exc).__name__)
+        return None
+
+
+async def update_progress(progress_message, text: str) -> None:
+    if progress_message:
+        await best_effort(progress_message.edit_text(text))
+
+
 def get_media_details(message) -> Tuple[object, str, str]:
     if message.voice:
         return message.voice, ".ogg", "voice note"
@@ -284,21 +334,28 @@ def plan_chunk_durations(duration: float) -> list[float]:
     return chunks
 
 
-async def split_media(
-    input_path: str,
-    output_directory: str,
-    chunk_durations: list[float],
-) -> list[str]:
-    """Re-encode media into exactly the planned number of MP3 chunks."""
-    if not chunk_durations:
-        raise ValueError("chunk_durations must contain at least one chunk")
+async def probe_audio_codec(path: str) -> str:
+    process = await asyncio.create_subprocess_exec(
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=codec_name",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        path,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    stdout, _stderr = await process.communicate()
+    return stdout.decode().strip().lower() if process.returncode == 0 else ""
 
-    # Use explicit split times rather than FFmpeg's repeating segment_time.
-    # Repeating segmentation can create a tiny extra MP3 at EOF because of
-    # encoder frame padding; explicit boundaries leave that padding in the
-    # planned final chunk instead.
-    output_pattern = str(Path(output_directory) / "chunk_%04d.mp3")
-    args = [
+
+def mp3_encode_args(input_path: str) -> list[str]:
+    """FFmpeg arguments that normalize audio to a small mono MP3."""
+    return [
         "ffmpeg",
         "-hide_banner",
         "-loglevel",
@@ -321,9 +378,53 @@ async def split_media(
         "-1",
     ]
 
+
+def stream_copy_args(input_path: str) -> list[str]:
+    """FFmpeg arguments that cut the existing audio stream without re-encoding."""
+    return [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        input_path,
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-c:a",
+        "copy",
+        "-map_metadata",
+        "-1",
+    ]
+
+
+async def run_ffmpeg(args: list[str]) -> None:
+    process = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _stdout, stderr = await process.communicate()
+    if process.returncode != 0:
+        raise RuntimeError(f"ffmpeg could not process the media: {stderr.decode().strip()}")
+
+
+async def _segment_media(
+    base_args: list[str],
+    output_directory: str,
+    extension: str,
+    chunk_durations: list[float],
+) -> list[str]:
+    output_pattern = str(Path(output_directory) / f"chunk_%04d{extension}")
+    args = list(base_args)
     if len(chunk_durations) == 1:
         args.append(output_pattern.replace("%04d", "0000"))
     else:
+        # Use explicit split times rather than FFmpeg's repeating segment_time.
+        # Repeating segmentation can create a tiny extra file at EOF because of
+        # encoder frame padding; explicit boundaries leave that padding in the
+        # planned final chunk instead.
         cumulative = 0.0
         split_times = []
         for chunk_duration in chunk_durations[:-1]:
@@ -339,22 +440,86 @@ async def split_media(
             output_pattern,
         ])
 
-    process = await asyncio.create_subprocess_exec(
-        *args,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    _stdout, stderr = await process.communicate()
-    if process.returncode != 0:
-        raise RuntimeError(f"ffmpeg could not split the media: {stderr.decode().strip()}")
+    await run_ffmpeg(args)
 
-    chunks = sorted(str(path) for path in Path(output_directory).glob("chunk_*.mp3"))
+    chunks = sorted(
+        str(path) for path in Path(output_directory).glob(f"chunk_*{extension}")
+    )
     if len(chunks) != len(chunk_durations):
         raise RuntimeError(
             "ffmpeg produced an unexpected number of audio chunks "
             f"({len(chunks)} instead of {len(chunk_durations)})"
         )
     return chunks
+
+
+def remove_chunks(output_directory: str) -> None:
+    for path in Path(output_directory).glob("chunk_*"):
+        path.unlink(missing_ok=True)
+
+
+async def split_media(
+    input_path: str,
+    output_directory: str,
+    chunk_durations: list[float],
+) -> list[str]:
+    """Split media into exactly the planned number of audio chunks.
+
+    The existing audio stream is copied when possible, which is near instant.
+    Anything else is re-encoded to MP3.
+    """
+    if not chunk_durations:
+        raise ValueError("chunk_durations must contain at least one chunk")
+
+    extension = STREAM_COPY_EXTENSIONS.get(await probe_audio_codec(input_path))
+    if extension:
+        try:
+            chunks = await _segment_media(
+                stream_copy_args(input_path),
+                output_directory,
+                extension,
+                chunk_durations,
+            )
+            if all(
+                0 < os.path.getsize(chunk) <= GROQ_UPLOAD_LIMIT_BYTES
+                for chunk in chunks
+            ):
+                return chunks
+            logger.warning("Copied chunks have unusable sizes; re-encoding")
+        except RuntimeError:
+            logger.warning("Fast audio split failed; re-encoding")
+        remove_chunks(output_directory)
+
+    return await _segment_media(
+        mp3_encode_args(input_path), output_directory, ".mp3", chunk_durations
+    )
+
+
+async def transcribe_chunk(
+    path: str,
+    audio_seconds: float,
+    wait_callback: Optional[Callable[[float], Awaitable[None]]] = None,
+) -> str:
+    """Transcribe one chunk, re-encoding it once if Groq rejects its format."""
+    try:
+        return await transcribe_file(path, audio_seconds, wait_callback)
+    except Exception as exc:
+        status_code = getattr(exc, "status_code", None)
+        rejected = status_code == 400 or (
+            isinstance(status_code, int) and status_code >= 500
+        )
+        # A chunk that is already a re-encoded MP3 has nothing left to normalize.
+        if not rejected or (status_code == 400 and path.endswith(".mp3")):
+            raise
+        logger.warning("Groq rejected a chunk (status=%s); re-encoding it", status_code)
+        source = Path(path)
+        encoded = str(source.with_name(f"retry_{source.stem}.mp3"))
+        try:
+            await run_ffmpeg(mp3_encode_args(path) + [encoded])
+            return await transcribe_file(encoded, audio_seconds, wait_callback)
+        finally:
+            if not await cleanup_file(encoded, "re-encoded audio chunk"):
+                raise PrivacyCleanupError("Could not delete a re-encoded audio chunk")
 
 
 def get_active_language() -> str:
@@ -585,6 +750,17 @@ async def version(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(message)
 
 
+async def send_failure(update: Update, progress_message, message: str) -> None:
+    """Deliver a final failure notice, even if the status message cannot be edited."""
+    if progress_message:
+        try:
+            await progress_message.edit_text(message)
+            return
+        except TelegramError:
+            pass
+    await telegram_retry("Telegram reply", lambda: update.message.reply_text(message))
+
+
 async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Run up to two media jobs concurrently without blocking commands."""
     if not is_authorized(update):
@@ -595,19 +771,25 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     queued_message = None
     if media_job_semaphore.locked():
-        queued_message = await update.message.reply_text(
-            "⏳ Two recordings are already being processed. This one is queued."
+        queued_message = await best_effort(
+            update.message.reply_text(
+                "⏳ Two recordings are already being processed. This one is queued."
+            )
         )
     async with media_job_semaphore:
         if queued_message:
-            await queued_message.edit_text("▶️ Starting this queued recording now…")
+            await update_progress(
+                queued_message, "▶️ Starting this queued recording now…"
+            )
         await process_media(update, context)
 
 
 async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Receive voice/audio/video, transcribe it, and return the result."""
 
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+    await best_effort(
+        context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+    )
 
     downloaded_path = None
     local_cache_path = None
@@ -638,11 +820,16 @@ async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             return
 
         if declared_duration > CHUNK_SECONDS:
-            progress_message = await update.message.reply_text(
-                "⬇️ Downloading long media…"
+            progress_message = await best_effort(
+                update.message.reply_text("⬇️ Downloading long media…")
             )
 
-        new_file = await context.bot.get_file(media.file_id)
+        new_file = await telegram_retry(
+            "Telegram file fetch",
+            lambda: context.bot.get_file(
+                media.file_id, read_timeout=TELEGRAM_FILE_TIMEOUT_SECONDS
+            ),
+        )
         local_cache_path = get_local_cache_path(new_file.file_path)
         if TELEGRAM_LOCAL_MODE and not local_cache_path:
             raise PrivacyCleanupError(
@@ -655,7 +842,12 @@ async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             # Offload it so /usage remains responsive during large copies.
             await asyncio.to_thread(shutil.copyfile, local_cache_path, downloaded_path)
         else:
-            await new_file.download_to_drive(downloaded_path)
+            await telegram_retry(
+                "Telegram download",
+                lambda: new_file.download_to_drive(
+                    downloaded_path, read_timeout=TELEGRAM_FILE_TIMEOUT_SECONDS
+                ),
+            )
 
         duration = await probe_duration(downloaded_path, fallback=declared_duration)
 
@@ -667,8 +859,10 @@ async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             async def keep_typing(
                 _attempt: int, _maximum: int, _delay: float
             ) -> None:
-                await context.bot.send_chat_action(
-                    chat_id=update.effective_chat.id, action="typing"
+                await best_effort(
+                    context.bot.send_chat_action(
+                        chat_id=update.effective_chat.id, action="typing"
+                    )
                 )
 
             text_result = await transcribe_file(
@@ -677,12 +871,20 @@ async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 retry_callback=keep_typing,
             )
             if not text_result:
-                await update.message.reply_text("⚠️ Could not hear any speech.")
+                await telegram_retry(
+                    "Telegram reply",
+                    lambda: update.message.reply_text("⚠️ Could not hear any speech."),
+                )
             else:
                 # Preserve the original short-media behavior: a copyable message.
-                await update.message.reply_text(f"`{text_result}`", parse_mode="Markdown")
+                await telegram_retry(
+                    "Telegram reply",
+                    lambda: update.message.reply_text(
+                        f"`{text_result}`", parse_mode="Markdown"
+                    ),
+                )
             if progress_message:
-                await progress_message.delete()
+                await best_effort(progress_message.delete())
             return
 
         if local_cache_path:
@@ -693,17 +895,21 @@ async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             local_cache_path = None
 
         if progress_message is None:
-            progress_message = await update.message.reply_text(
-                "✂️ Preparing long media…"
+            progress_message = await best_effort(
+                update.message.reply_text("✂️ Preparing long media…")
             )
         else:
-            await progress_message.edit_text("✂️ Preparing long media…")
+            await update_progress(progress_message, "✂️ Preparing long media…")
 
         if duration > UsageTracker.AUDIO_SECONDS_PER_HOUR:
-            await progress_message.edit_text(
+            too_long = (
                 "❌ This recording is longer than the bot’s two-hour per-job limit. "
                 "Please send it as separate recordings no longer than two hours each."
             )
+            if progress_message:
+                await update_progress(progress_message, too_long)
+            else:
+                await update.message.reply_text(too_long)
             return
 
         chunk_durations = plan_chunk_durations(duration)
@@ -724,7 +930,8 @@ async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 break
             if capacity_wait > MAX_AUTOMATIC_LIMIT_WAIT_SECONDS:
                 raise UsageLimitUnavailable(capacity_wait)
-            await progress_message.edit_text(
+            await update_progress(
+                progress_message,
                 "⏸ Waiting for enough hourly Groq capacity to process the complete "
                 f"recording: {format_duration(capacity_wait)}\n"
                 "The bot will continue automatically."
@@ -732,7 +939,8 @@ async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await asyncio.sleep(capacity_wait + 0.25)
 
         with tempfile.TemporaryDirectory(prefix="whisper_chunks_") as chunk_directory:
-            await progress_message.edit_text(
+            await update_progress(
+                progress_message,
                 f"✂️ Splitting {format_duration(duration)} into "
                 f"{estimated_parts} ordered parts…"
             )
@@ -754,21 +962,11 @@ async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             ):
 
                 async def show_wait(wait_seconds: float, part=index) -> None:
-                    await progress_message.edit_text(
+                    await update_progress(
+                        progress_message,
                         f"⏸ Rate-limit pause before part {part}/{len(chunks)}: "
                         f"{format_duration(wait_seconds)}\n"
-                        "The bot will continue automatically."
-                    )
-
-                async def show_retry(
-                    attempt: int,
-                    maximum: int,
-                    delay: float,
-                    part=index,
-                ) -> None:
-                    await progress_message.edit_text(
-                        f"🔄 Groq temporary error on part {part}/{len(chunks)}. "
-                        f"Retry {attempt}/{maximum} in {format_duration(delay)}…"
+                        "The bot will continue automatically.",
                     )
 
                 snapshot = usage_tracker.snapshot()
@@ -776,18 +974,18 @@ async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     snapshot.audio_hour.limit,
                     snapshot.audio_hour.used + max(10.0, chunk_duration),
                 )
-                await progress_message.edit_text(
+                await update_progress(
+                    progress_message,
                     f"🎙 Transcribing part {index}/{len(chunks)}…\n"
                     f"Completed: {index - 1}/{len(chunks)}\n"
                     f"Hourly audio: [{progress_bar(projected, snapshot.audio_hour.limit)}] "
                     f"{format_duration(projected)} / 2h"
                 )
                 try:
-                    part_text = await transcribe_file(
+                    part_text = await transcribe_chunk(
                         chunk_path,
                         chunk_duration,
                         show_wait,
-                        show_retry,
                     )
                 finally:
                     chunk_deleted = await cleanup_file(
@@ -798,7 +996,8 @@ async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                             "Could not delete a processed audio chunk"
                         )
                 transcribed_parts.append(part_text)
-                await progress_message.edit_text(
+                await update_progress(
+                    progress_message,
                     f"✅ Transcribed part {index}/{len(chunks)}\n"
                     f"Completed: {index}/{len(chunks)}"
                 )
@@ -807,22 +1006,31 @@ async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 part.strip() for part in transcribed_parts if part.strip()
             )
             if not text_result:
-                await progress_message.edit_text("⚠️ Could not hear any speech.")
+                await telegram_retry(
+                    "Telegram reply",
+                    lambda: update.message.reply_text("⚠️ Could not hear any speech."),
+                )
                 return
 
             output_path = Path(chunk_directory) / "transcription.txt"
             output_path.write_text(text_result + "\n", encoding="utf-8")
             filename = transcription_filename(media, file_ext, media_label)
-            with output_path.open("rb") as output_file:
-                await update.message.reply_document(
-                    document=InputFile(output_file, filename=filename),
+            document_bytes = output_path.read_bytes()
+            await telegram_retry(
+                "Telegram document upload",
+                lambda: update.message.reply_document(
+                    document=InputFile(document_bytes, filename=filename),
                     caption=(
                         f"✅ Transcription complete: {len(chunks)} ordered parts, "
                         f"{format_duration(duration)} total."
                     ),
-                )
-            await progress_message.edit_text(
-                f"✅ Completed {len(chunks)}/{len(chunks)} parts and sent the text file."
+                    read_timeout=TELEGRAM_UPLOAD_TIMEOUT_SECONDS,
+                    write_timeout=TELEGRAM_UPLOAD_TIMEOUT_SECONDS,
+                ),
+            )
+            await update_progress(
+                progress_message,
+                f"✅ Completed {len(chunks)}/{len(chunks)} parts and sent the text file.",
             )
 
     except UsageLimitUnavailable as exc:
@@ -831,20 +1039,14 @@ async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"capacity. Try again in about {format_duration(exc.wait_seconds)}. "
             "Use /usage for the live meter."
         )
-        if progress_message:
-            await progress_message.edit_text(message)
-        else:
-            await update.message.reply_text(message)
+        await send_failure(update, progress_message, message)
     except PrivacyCleanupError:
         logger.error("Privacy cleanup failed; transcription was aborted")
         message = (
             "❌ Privacy protection stopped this job because an audio file could not "
             "be deleted immediately. Processing has stopped."
         )
-        if progress_message:
-            await progress_message.edit_text(message)
-        else:
-            await update.message.reply_text(message)
+        await send_failure(update, progress_message, message)
     except Exception as exc:
         logger.error(
             "Media processing failed (%s, status=%s)",
@@ -872,10 +1074,7 @@ async def process_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
         else:
             message = "❌ An error occurred during transcription."
-        if progress_message:
-            await progress_message.edit_text(message)
-        else:
-            await update.message.reply_text(message)
+        await send_failure(update, progress_message, message)
     finally:
         await cleanup_file(downloaded_path, "working media copy")
         await cleanup_local_cache(local_cache_path)

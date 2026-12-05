@@ -45,7 +45,7 @@ class BotHelperTests(unittest.TestCase):
     def test_media_is_split_into_ordered_chunks(self):
         async def run_test():
             with tempfile.TemporaryDirectory() as directory:
-                source = Path(directory) / "source.ogg"
+                source = Path(directory) / "source.flac"
                 chunks_directory = Path(directory) / "chunks"
                 chunks_directory.mkdir()
                 subprocess.run(
@@ -60,9 +60,7 @@ class BotHelperTests(unittest.TestCase):
                         "-i",
                         "sine=frequency=440:duration=6",
                         "-c:a",
-                        "libopus",
-                        "-b:a",
-                        "12k",
+                        "flac",
                         str(source),
                     ],
                     check=True,
@@ -200,7 +198,7 @@ class BotHelperTests(unittest.TestCase):
                 async def send_chat_action(self, **_kwargs):
                     events.append("typing")
 
-                async def get_file(self, _file_id):
+                async def get_file(self, _file_id, **_kwargs):
                     return local_file
 
             class LocalFile:
@@ -297,11 +295,11 @@ class BotHelperTests(unittest.TestCase):
             class LocalFile:
                 file_path = "https://telegram.invalid/file.mp3"
 
-                async def download_to_drive(self, path):
+                async def download_to_drive(self, path, **_kwargs):
                     Path(path).write_bytes(b"audio")
 
             class Bot:
-                async def get_file(self, _file_id):
+                async def get_file(self, _file_id, **_kwargs):
                     return LocalFile()
 
                 async def send_chat_action(self, **_kwargs):
